@@ -279,6 +279,8 @@ A bag file can be simulated in the playbag mode by providing its path to `@spin`
 
 Ensure that no other publishers for the topics subscribed to by the Rclc object are active during the simulation.
 
+A replay of bags into a static node in the same process, with timers in recorded time, is designed in [docs/replay.md](docs/replay.md) but not implemented yet.
+
 ## Limitations
 ### Simulation Accuracy
 ROS has a known weakness when it comes to simulation (refer, for example, to [this question](https://robotics.stackexchange.com/q/112483) and the overwhelming responses it has received). To accurately simulate a bag file, `ros2 bag play` shall be started
