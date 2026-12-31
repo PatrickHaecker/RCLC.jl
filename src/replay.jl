@@ -4,13 +4,27 @@
 Return the current time of `node` in nanoseconds since the Unix epoch.
 
 A live node reads the system clock. A replayed node returns the recorded time of the event it processes, so it
-measures the recorded intervals however fast the replay runs. Read the time of a node only through this function,
-not through `time_ns` or `clock_gettime`, so that the node computes the same under replay as live.
+measures the recorded intervals however fast the replay runs. Read the time of a node only through this function and
+[`RCLC.steady`](@ref), not through `time_ns` or `clock_gettime`, so that the node computes the same under replay as live.
 """
 now(::ARclc) = system_time()
 now(node::StaticNode) = now(backend(node))
 now(::Live) = system_time()
 now(replay::ReplayBackend) = replay.clock.now
+
+"""
+    RCLC.steady(node)::Int64
+
+Return the current time of `node` in nanoseconds for measuring intervals.
+
+A live node reads a monotonic clock with an arbitrary origin, which, unlike the system clock of [`RCLC.now`](@ref),
+never jumps when the system time is corrected. A replayed node returns the recorded time of the event it processes, the
+same as `RCLC.now`. Only differences of these times have a meaning.
+"""
+steady(::ARclc) = Int64(time_ns())
+steady(node::StaticNode) = steady(backend(node))
+steady(::Live) = Int64(time_ns())
+steady(replay::ReplayBackend) = replay.clock.now
 
 function system_time()
     timespec = Ref{NTuple{2, Clong}}()

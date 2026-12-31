@@ -55,6 +55,7 @@ set(value) = message -> (message.data = UInt8(value); nothing)
         RCLC.deliver!(set(4), node, 2, 1040; cause = ("bag", Int64(9)))
         @test RCLC.cause(node) == ("bag", 9)
         @test RCLC.now(node) == 1040
+        @test RCLC.steady(node) == 1040
         RCLC.finish!(node)
         @test RCLC.now(node) == 1040
         @test RCLC.cause(node) == ("fast", 4)
@@ -108,6 +109,8 @@ end
     LiveTimerNode("replay_live"; tick = @callback(1.0 => (_ -> nothing)())) do node
         @test_throws ArgumentError RCLC.advance!(node, 0)
         @test abs(RCLC.now(node) - round(Int64, time() * 1e9)) < 1_000_000_000
+        before = Int64(time_ns())
+        @test before <= RCLC.steady(node) <= Int64(time_ns())
     end
 end
 
