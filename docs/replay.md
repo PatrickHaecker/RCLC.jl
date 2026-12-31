@@ -1,6 +1,6 @@
 # Replay — design
 
-**Status:** design. Nothing is implemented yet.
+**Status:** the replay backend is implemented and documented in the [README](../README.md#replay). `replay!` on top of ROSBags.jl is not implemented yet.
 
 Replay drives a node of the [static interface](../README.md#static-interface) from recorded ROS 2 bags in the same process, without an `rcl` context, a DDS participant or a `ros2 bag play` subprocess. Reading the bags is the job of [ROSBags.jl](https://github.com/PatrickHaecker/ROSBags.jl), which RCLC.jl takes as a weak dependency.
 
@@ -34,12 +34,12 @@ Replay removes all three. ROSBags.jl merges the bags, a single loop delivers the
 
 - **A virtual clock.** During replay, a node's current time is the timestamp of the event being processed, not the wall clock. RCLC.jl gets a function returning the current time of a node: live it is the system time, in replay the recorded time. A node reads its current time only through this function, never through `time_ns` or `clock_gettime`, so that it measures the same intervals under replay as live. A message's `messages.timestamp` in the bag, the time the recorder received it, is its time. Header stamps inside the payload are data and pass through unchanged.
 - **Order of events.** Events are ordered by the key `(time, kind, position)`. At equal times messages go before timers, so a timer due at a time sees every message received at that time. A watchdog therefore counts a message received exactly at its deadline as on time. Messages with equal times are ordered by ROSBags.jl's merge key, i.e. by the position of their bag in the call and then by their row id. Timers with equal deadlines are ordered by their declaration in `@ROSNode`.
-- **Timer deadlines.** A timer with period `p` is due at `t0 + k·p` for `k = 1, 2, …`, in integer nanoseconds, where `t0` is the time of the first message delivered, so deadlines do not drift. Every period fires, also during a gap in the recording, as it would live. No timer fires after the last message. The phase of the timers in the recorded run is not in the bag and is not reconstructed.
+- **Timer deadlines.** A timer with period `p` is due at `t0 + k·p` for `k = 1, 2, …`, in integer nanoseconds, where `t0` is the time of the first message delivered, so deadlines do not drift. Every period fires, also during a gap in the recording, as it would live. No timer due after the last message fires. The phase of the timers in the recorded run is not in the bag and is not reconstructed.
 - **No pacing.** Replay runs as fast as the callbacks return. Playing at the recorded speed is what `ros2 bag play` is for.
 
 ## Published messages
 
-- **Observation.** What a node publishes is handed to a function given to `replay!`, together with the publisher's name and the current time, instead of being sent over DDS. The message is the publisher's own `node.output`, which every publish sends by reference. The observer therefore receives it under the rule that holds for every subscription callback: the message is valid during the call, and an observer that keeps it copies it. `@publish node.output` therefore has to reach the node's backend, which `publish(entry)` cannot do today.
+- **Observation.** What a node publishes is handed to the function given to `Replay`, together with the publisher's name and the current time, instead of being sent over DDS. The function is part of the node's type, so the call dispatches statically. The message is the publisher's own `node.output`, which every publish sends by reference. The observer therefore receives it under the rule that holds for every subscription callback: the message is valid during the call, and an observer that keeps it copies it. `@publish node.output` therefore calls `publish(node, Val(:output))`, which reaches the node's backend.
 - **Output bags.** An observer provided by the extension writes the published messages into a derived bag through ROSBags.jl, serialized with `ROSMessages.serialize!`. The timestamp of a row is the time of the event whose callback published it. Its cause is the input bag file and row id, or the name of the timer and the number of its deadline. Such a bag replays as the input of a later stage, which then runs without the node that produced it.
 
 ## Several recordings
@@ -48,23 +48,21 @@ Each call to `replay!` drives one node through one recording and runs single-thr
 
 ## Interface
 
-The names and signatures are a proposal, to be settled during the implementation.
+The backend is implemented as documented in the [README](../README.md#replay). The interface of `replay!` is a proposal, to be settled during its implementation.
 
 ```julia
 using RCLC, ROSBags
 
-CounterNode("counter", Replay();
+CounterNode("counter", Replay((name, message, time) -> record(name, message, time));
         output = "/count",
         input = @callback("/counter"(state)),
         tick = @callback(period => on_tick!(state))) do node
 
-    replay!(node, Bag("recording/gnss"), Bag("recording/main");
-        offsets = (0, 250_000),
-        published = (name, message, time) -> record(name, message, time))
+    replay!(node, Bag("recording/gnss"), Bag("recording/main"); offsets = (0, 250_000))
 end
 ```
 
-The backend API without ROSBags.jl, for tests and other sources, delivers one event at a time: fire the timers due before a time, set the current time, and call the callback of a subscription whose message the caller has filled.
+`replay!` feeds the merged stream of ROSBags.jl to `RCLC.deliver!`, selecting the subscription by the index of the row's topic in `RCLC.subscription_topics(node)`. It ends with `RCLC.finish!`.
 
 ## Tests
 

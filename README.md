@@ -171,9 +171,38 @@ end
 
 The option is a node property. It is stored in the node's type, so the spin calls compile to a single C call with no runtime branch. It requires Julia 1.12 or newer and throws `ArgumentError` on older versions. The dynamic interface accepts the same option as a positional argument, for example `@Rclc("NODE_NAME", true) do rclc`. The option only affects the spin call itself. Its arguments are native or RCL-allocated, so no Julia-managed memory is exposed during the wait. Other C calls, such as publishing, remain GC-unsafe.
 
+### Replay
+
+A node of the static interface can be driven from recorded messages instead of the ROS middleware. Pass `Replay()` after the node name:
+
+```julia
+published(name, message, time) = println(name, " published ", message.data, " at ", time)
+
+CounterNode("counter", Replay(published);
+        output = "/counter_out",
+        input = @callback("/counter"(state)),
+        tick = @callback(period => on_tick!(state))) do node
+
+    for (k, time) in enumerate(recorded_times)
+        RCLC.deliver!(message -> (message.data = k % UInt8; nothing), node, Val(:input), time)
+    end
+    RCLC.finish!(node)
+end
+```
+
+A replayed node initializes no `rcl` context and joins no DDS domain. Its callbacks are configured and called as live, so the same code runs under replay and live.
+
+- `RCLC.now(node)` returns the current time in nanoseconds since the Unix epoch: the system time of a live node, and the recorded time of the processed event under replay. Read the time of a node only through `RCLC.now`, so that replay reproduces the intervals of the recording however fast it runs.
+- `RCLC.deliver!(fill!, node, subscription, time)` fires the timers due before `time`, calls `fill!` on the message buffer of the subscription and calls the subscription's callback. The subscription is selected by `Val(:name)` or by the index of its topic in `RCLC.subscription_topics(node)`. The buffer is initialized with `ROSMessages.init!`, so `fill!` can deserialize a recorded payload into it with `ROSMessages.deserialize!`.
+- Timers run in recorded time. A timer with period `p` is due at `t0 + k·p` for `k = 1, 2, …`, where `t0` is the time of the first message, so deadlines do not drift. At equal times, messages go before timers. Timers with equal deadlines fire in the order of their declaration. Every period fires, also in gaps of the recording. `RCLC.finish!(node)` fires the timers due at the time of the last message. No timer due later fires. `RCLC.advance!(node, time)` fires the timers due before `time` without a message.
+- Every `@publish` calls the function given to `Replay` with the name of the publisher, the message and the current time. The message is valid only during the call.
+- `stop!(node)` ends the delivery of messages and timers. The error policies apply as live. A replayed node cannot have clients. `spin!` throws an `ArgumentError` for a replayed node.
+
+Replaying rosbag2 recordings with `replay!` needs [ROSBags.jl](https://github.com/PatrickHaecker/ROSBags.jl) and is designed in [docs/replay.md](docs/replay.md).
+
 ### Trimming
 
-`test/static_trim.jl` exercises real static publisher/subscription/timer callbacks, same-type instances, GC rooting, both error policies, and cleanup. Service-client request/reply behavior is covered separately by `test/static.jl`. From the package root, run the strict JuliaC build with:
+`test/static_trim.jl` exercises real static publisher/subscription/timer callbacks, same-type instances, GC rooting, both error policies, replay, and cleanup. Service-client request/reply behavior is covered separately by `test/static.jl`. From the package root, run the strict JuliaC build with:
 
 ```shell
 julia --startup-file=no --project=test/trim -e 'using Pkg; Pkg.instantiate()'
@@ -279,7 +308,7 @@ A bag file can be simulated in the playbag mode by providing its path to `@spin`
 
 Ensure that no other publishers for the topics subscribed to by the Rclc object are active during the simulation.
 
-A replay of bags into a static node in the same process, with timers in recorded time, is designed in [docs/replay.md](docs/replay.md) but not implemented yet.
+A replay of recorded messages into a static node in the same process, with timers in recorded time, is described in [Replay](#replay).
 
 ## Limitations
 ### Simulation Accuracy
@@ -287,7 +316,7 @@ ROS has a known weakness when it comes to simulation (refer, for example, to [th
 _after_ the program's subscriptions have been added and the executor is spinning. However, to simulate accurately, the program's timers shall fire in exactly the right total order given by all subscription and publishing events, using the same ROS time as when the measurement were recorded. This means that `ros2 bag play` shall not be started _before_ the program's timers are added and the executor is spinning. This requires delicate coordination, which is not yet implemented for the general case, partly because `rclc` lacks the necessary support (see [Clocks](#clocks)). However, this coordination is done when no timer is used, and the simulation is started from `RCLC.jl` (see [Simulation](#simulation)).
 
 ### Clocks
-`RCLC.jl` currently does not support ROS time, as rclc does not support it.
+`RCLC.jl` currently does not support ROS time, as rclc does not support it. `RCLC.now` returns the system time of a live node and the recorded time of a replayed one.
 
 ### Stability
 The interface is not stable, yet, and will probably be changed in the future.

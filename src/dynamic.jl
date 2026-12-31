@@ -147,8 +147,9 @@ function getpublisher end
 Publish the message belonging to the corresponding publisher.
 """
 macro publish(identifier::Expr)
-    return :($getpublisher($(identifier.args[1]), $(identifier.args[2])) |> $publish) |> esc
+    return :($publish($(identifier.args[1]), Val($(identifier.args[2])))) |> esc
 end
+publish(rclc::ARclc, ::Val{N}) where N = publish(getpublisher(rclc, N))
 
 struct SubscriptionSpec{T,F}
     topic_spec::TopicSpec{T}
