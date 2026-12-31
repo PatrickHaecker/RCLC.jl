@@ -10,7 +10,9 @@ typed_topics(entries::Tuple) = first(entries) isa StaticSubscription ?
     (TypedTopic(first(entries).topic, typeof(first(entries).message)), typed_topics(Base.tail(entries))...) :
     typed_topics(Base.tail(entries))
 
-function RCLC.replay!(node::StaticNode, bags::Bag...; offsets = zeros(Int64, length(bags)),
+RCLC.replay!(node::StaticNode, bags::Bag...; kwargs...) = RCLC.replay!(node, collect(Bag, bags); kwargs...)
+
+function RCLC.replay!(node::StaticNode, bags::AbstractVector{Bag}; offsets = zeros(Int64, length(bags)),
         start::Integer = typemin(Int64), stop::Integer = typemax(Int64))
     ready_replay(node)
     topics = typed_topics(values(entities(node)))
@@ -18,7 +20,7 @@ function RCLC.replay!(node::StaticNode, bags::Bag...; offsets = zeros(Int64, len
     allunique(map(topic -> topic.name, topics)) ||
         throw(ArgumentError("Replay delivers each topic to one subscription, but two subscriptions of the node have the same topic."))
     paths = [file.path for bag in bags for file in bag.files]
-    stream = messages(bags...; topics, offsets, start, stop)
+    stream = messages(bags; topics, offsets, start, stop)
     try
         for m in stream
             node.stopped && break

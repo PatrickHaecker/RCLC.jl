@@ -221,6 +221,7 @@ end
 
 """
     replay!(node, bags::ROSBags.Bag...; offsets, start, stop) -> node
+    replay!(node, bags::AbstractVector{ROSBags.Bag}; offsets, start, stop) -> node
 
 Replay the messages of `bags` into the subscriptions of `node`, which is constructed with [`Replay`](@ref).
 

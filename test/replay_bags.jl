@@ -97,6 +97,7 @@ mktempdir() do directory
         # A split recording replays like a bag merged from it.
         @test withoutcause(replayed(merged)) == withoutcause(log)
         @test replayed(a, b) == log
+        @test replayed([a, b]) == log
     end
 
     @testset "Replay offsets and window" begin
