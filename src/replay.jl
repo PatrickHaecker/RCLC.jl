@@ -50,7 +50,15 @@ with_entity(_, ::Tuple{}, _::Int) = nothing
 with_entity(f::F, entries::Tuple, position::Int) where F =
     position == 1 ? (f(first(entries)); nothing) : with_entity(f, Base.tail(entries), position - 1)
 
-fire!(node::StaticNode, entry::StaticTimer) = (entry.fired += 1; dispatch_callback(node, entry); after_callback(node))
+function fire!(node::StaticNode, entry::StaticTimer)
+    entry.fired += 1
+    clock = backend(node).clock
+    clock.source = entry.label
+    clock.source_id = entry.fired
+    dispatch_callback(node, entry)
+    after_callback(node)
+    return nothing
+end
 fire!(_::StaticNode, _) = nothing
 
 # Fire the timers due before `limit`, or also at `limit` if `inclusive`, in the order of their deadlines.
@@ -132,36 +140,84 @@ subscription_topics(entries::Tuple) = first(entries) isa StaticSubscription ?
     (first(entries).topic, subscription_topics(Base.tail(entries))...) : subscription_topics(Base.tail(entries))
 
 """
-    RCLC.deliver!(fill!, node, subscription, time::Integer) -> node
+    RCLC.cause(node)::Union{Nothing, Tuple{String, Int64}}
+
+Return the cause of the event that the replayed `node` processes, or `nothing` for a message delivered without one.
+
+The cause of a timer callback is the name of the timer and the number of its deadline, counting from 1. The cause of a
+message is the one given to [`RCLC.deliver!`](@ref), which [`replay!`](@ref) sets to the path of the bag file and the
+row id of the message.
+"""
+function cause(node::StaticNode)
+    clock = ready_replay(node).clock
+    isempty(clock.source) && return nothing
+    return clock.source, clock.source_id
+end
+
+"""
+    RCLC.deliver!(fill!, node, subscription, time::Integer; cause = nothing) -> node
 
 Deliver a message received at `time` to a subscription of the replayed `node`.
 
 Fire the timers due before `time` with [`RCLC.advance!`](@ref), call `fill!(message)` to write the message into the
 buffer of the subscription, and call the callback of the subscription. `subscription` is `Val(:name)` for the
 subscription declared as `name`, or the index of its topic in [`RCLC.subscription_topics`](@ref). The buffer is
-initialized with `ROSMessages.init!`, so `fill!` can deserialize into it with `ROSMessages.deserialize!`. After
-`stop!(node)`, the clock still advances, but no callback is called.
+initialized with `ROSMessages.init!`, so `fill!` can deserialize into it with `ROSMessages.deserialize!`. `cause` is
+`nothing` or a tuple `(source, id)`, which [`RCLC.cause`](@ref) returns during the callback. After `stop!(node)`, the
+clock still advances, but no callback is called.
 """
-function deliver!(fill!::F, node::StaticNode, name::Val, time::Integer) where F
+function deliver!(fill!::F, node::StaticNode, name::Val, time::Integer; cause::Union{Nothing, Tuple{String, Int64}} = nothing) where F
     entry = entity(node, name)::StaticSubscription
     advance!(node, time)
-    resources(node).execution.stopped || receive!(fill!, node, entry)
+    resources(node).execution.stopped && return node
+    setcause!(backend(node).clock, cause)
+    receive!(fill!, node, entry)
     return node
 end
 
-function deliver!(fill!::F, node::StaticNode, index::Integer, time::Integer) where F
+function deliver!(fill!::F, node::StaticNode, index::Integer, time::Integer; cause::Union{Nothing, Tuple{String, Int64}} = nothing) where F
     1 <= index <= length(subscription_topics(node)) || throw(ArgumentError(lazy"The node has no subscription $index."))
     advance!(node, time)
     resources(node).execution.stopped && return node
+    setcause!(backend(node).clock, cause)
     with_subscription(entry -> receive!(fill!, node, entry), values(entities(node)), Int(index))
     return node
 end
 
+setcause!(clock::ReplayClock, ::Nothing) = (clock.source = ""; clock.source_id = 0; nothing)
+setcause!(clock::ReplayClock, (source, id)::Tuple{String, Int64}) = (clock.source = source; clock.source_id = id; nothing)
+
 """
-    replay!(node, bags...; kwargs...) -> node
+    RCLC.BagOutput(writer)
 
-Replay recorded bags into `node`, which is constructed with [`Replay`](@ref).
+Return an observer for [`Replay`](@ref) that writes every message published by the replayed node into `writer`.
 
-`using ROSBags` defines the methods of this function.
+`writer` is a `ROSBags.BagWriter`, and `using ROSBags` defines the method that writes. A row gets the topic and the
+message type of its publisher, the current time of the node as timestamp, and [`RCLC.cause(node)`](@ref RCLC.cause) as
+cause. The messages are serialized with `ROSMessages.serialize!` into one buffer, which is reused for every message.
+"""
+mutable struct BagOutput{W}
+    const writer::W
+    const buffer::ROSMessages.SerializedMessage
+    function BagOutput(writer::W) where W
+        output = new{W}(writer, ROSMessages.SerializedMessage())
+        return finalizer(o -> ROSMessages.fini!(o.buffer), output)
+    end
+end
+
+"""
+    replay!(node, bags::ROSBags.Bag...; offsets, start, stop) -> node
+
+Replay the messages of `bags` into the subscriptions of `node`, which is constructed with [`Replay`](@ref).
+
+`using ROSBags` defines the method. The messages of all bags come as one stream in the order of `ROSBags.messages`,
+which takes the clock offset of each bag in `offsets` and selects `start <= timestamp + offset < stop`. Each message
+goes to the subscription with its topic: it is deserialized into the buffer of the subscription while its bag row is
+current, with the bag file and the row id as its [`RCLC.cause`](@ref). Timers fire in recorded time, and the replay
+ends with [`RCLC.finish!`](@ref). `stop!(node)` ends it earlier.
+
+Throw an `ArgumentError` if `node` has no subscription or two subscriptions with the same topic, and a
+`ROSBags.BagError` if no bag has a topic of the subscriptions, or a recorded type differs from the type of its
+subscription.
 """
 function replay! end

@@ -7,6 +7,7 @@ using AsyncTestSets
 include("native.jl")
 include("static.jl")
 include("replay.jl")
+include("replay_bags.jl")
 
 # Start the slow, single-threaded Aqua analysis before the remaining tests so it runs in parallel with them, shortening the critical path.
 @asynctestset "Aqua.jl" begin

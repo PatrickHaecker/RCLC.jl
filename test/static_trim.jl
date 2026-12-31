@@ -36,7 +36,7 @@ trim_stop!(_::TrimStopNode) = error("Expected stop policy error")
 
 function trim_replay(state::TrimState)
     published = Ref(0)
-    observe(_, message, time) = (published[] += Int(message.data) + Int(time); nothing)
+    observe(node, _, message) = (published[] += Int(message.data) + Int(RCLC.now(node)); nothing)
     TrimNode("rclc_trim_replay", Replay(observe);
         output = "/rclc_trim_output", input = @callback("/rclc_trim_input"(state)),
         tick = @callback(1e-8 => trim_tick!(state))) do node

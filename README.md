@@ -173,43 +173,49 @@ The option is a node property. It is stored in the node's type, so the spin call
 
 ### Replay
 
-A node of the static interface can be driven from recorded messages instead of the ROS middleware. Pass `Replay()` after the node name:
+A node of the static interface can be driven from recorded ROS 2 bags instead of the ROS middleware. Pass `Replay()` after the node name, load [ROSBags.jl](https://github.com/PatrickHaecker/ROSBags.jl) and call `replay!`:
 
 ```julia
-published(name, message, time) = println(name, " published ", message.data, " at ", time)
+using RCLC, ROSBags
 
-CounterNode("counter", Replay(published);
+CounterNode("counter", Replay();
         output = "/counter_out",
         input = @callback("/counter"(state)),
         tick = @callback(period => on_tick!(state))) do node
 
-    for (k, time) in enumerate(recorded_times)
-        RCLC.deliver!(message -> (message.data = k % UInt8; nothing), node, Val(:input), time)
-    end
-    RCLC.finish!(node)
+    replay!(node, Bag("recording/gnss"), Bag("recording/main"))
 end
 ```
 
 A replayed node initializes no `rcl` context and joins no DDS domain. Its callbacks are configured and called as live, so the same code runs under replay and live.
 
+- `replay!(node, bags...; offsets, start, stop)` reads the bags as one stream in timestamp order, with a clock offset per bag and the time window `start <= timestamp + offset < stop`. Each message is deserialized into the buffer of the subscription with its topic and delivered to its callback. Each topic goes to one subscription, and a recorded type has to match the type of its subscription. The bags are read in the process, so a recording split into several bags needs no merge, and the replay runs as fast as the callbacks return.
 - `RCLC.now(node)` returns the current time in nanoseconds since the Unix epoch: the system time of a live node, and the recorded time of the processed event under replay. Read the time of a node only through `RCLC.now`, so that replay reproduces the intervals of the recording however fast it runs.
-- `RCLC.deliver!(fill!, node, subscription, time)` fires the timers due before `time`, calls `fill!` on the message buffer of the subscription and calls the subscription's callback. The subscription is selected by `Val(:name)` or by the index of its topic in `RCLC.subscription_topics(node)`. The buffer is initialized with `ROSMessages.init!`, so `fill!` can deserialize a recorded payload into it with `ROSMessages.deserialize!`.
-- Timers run in recorded time. A timer with period `p` is due at `t0 + k·p` for `k = 1, 2, …`, where `t0` is the time of the first message, so deadlines do not drift. At equal times, messages go before timers. Timers with equal deadlines fire in the order of their declaration. Every period fires, also in gaps of the recording. `RCLC.finish!(node)` fires the timers due at the time of the last message. No timer due later fires. `RCLC.advance!(node, time)` fires the timers due before `time` without a message.
-- Every `@publish` calls the function given to `Replay` with the name of the publisher, the message and the current time. The message is valid only during the call.
-- `stop!(node)` ends the delivery of messages and timers. The error policies apply as live. A replayed node cannot have clients. `spin!` throws an `ArgumentError` for a replayed node.
+- Timers run in recorded time. A timer with period `p` is due at `t0 + k·p` for `k = 1, 2, …`, where `t0` is the time of the first message, so deadlines do not drift. At equal times, messages go before timers. Timers with equal deadlines fire in the order of their declaration. Every period fires, also in gaps of the recording. No timer due after the last message fires.
+- Every `@publish` calls the function given to `Replay(published)` as `published(node, name, message)`, with the name of the publisher. The message is valid only during the call. `RCLC.now(node)` is the time of the publication, and `RCLC.cause(node)` its cause: the bag file and row id of the message being processed, or the name of the timer and the number of its deadline. `Replay(RCLC.BagOutput(writer))` writes the published messages into a `ROSBags.BagWriter` with these timestamps and causes, so a later stage can replay the output without the node.
+- `stop!(node)` ends the replay. The error policies apply as live. A replayed node cannot have clients. `spin!` throws an `ArgumentError` for a replayed node.
 
-Replaying rosbag2 recordings with `replay!` needs [ROSBags.jl](https://github.com/PatrickHaecker/ROSBags.jl) and is designed in [docs/replay.md](docs/replay.md).
+Messages from other sources are delivered one at a time, without ROSBags.jl:
+
+```julia
+for (k, time) in enumerate(recorded_times)
+    RCLC.deliver!(message -> (message.data = k % UInt8; nothing), node, Val(:input), time)
+end
+RCLC.finish!(node)
+```
+
+`RCLC.deliver!(fill!, node, subscription, time; cause)` fires the timers due before `time`, calls `fill!` on the message buffer of the subscription and calls the subscription's callback. The subscription is selected by `Val(:name)` or by the index of its topic in `RCLC.subscription_topics(node)`. The buffer is initialized with `ROSMessages.init!`, so `fill!` can deserialize a payload into it with `ROSMessages.deserialize!`. `RCLC.advance!(node, time)` fires the timers due before `time` without a message, and `RCLC.finish!(node)` fires the timers due at the current time, which ends a replay. The design and its reasons are in [docs/replay.md](docs/replay.md).
 
 ### Trimming
 
-`test/static_trim.jl` exercises real static publisher/subscription/timer callbacks, same-type instances, GC rooting, both error policies, replay, and cleanup. Service-client request/reply behavior is covered separately by `test/static.jl`. From the package root, run the strict JuliaC build with:
+`test/static_trim.jl` exercises real static publisher/subscription/timer callbacks, same-type instances, GC rooting, both error policies, replay, and cleanup. `test/replay_trim.jl` replays a bag into a node with ROSBags.jl and writes the node's output into a bag. It is built with its own environment in `test/replay_trim`, which adds ROSBags.jl. Service-client request/reply behavior is covered separately by `test/static.jl`. From the package root, run the strict JuliaC builds of both programs with:
 
 ```shell
 julia --startup-file=no --project=test/trim -e 'using Pkg; Pkg.instantiate()'
 julia --startup-file=no --project=test/trim test/run_static_trim.jl
 ```
 
-The script uses JuliaC from the separate `test/trim` environment, not as an RCLC runtime or test dependency. Linux builds disable executable stacks for the callback trampoline objects. The native executable is tested without a Julia package environment and must not load LLVM. The current callback implementation is validated on x86-64 Linux. The dynamic interface and bag playback are not part of this test.
+The script uses JuliaC from the separate `test/trim` environment, not as an RCLC runtime or test dependency. Linux builds disable executable stacks for the callback trampoline objects. The native executables are tested without a Julia package environment and must not load LLVM. The current callback implementation is validated on x86-64 Linux. The dynamic interface and its bag playback through `ros2 bag play` are not part of this test.
 
 ## Legacy dynamic interface
 

@@ -72,7 +72,8 @@ mutable struct StaticTimer{F,A}
     pointer::Cptr
     cfunction::Union{Nothing, Base.CFunction}
     initialized::Bool
-    # The number of deadlines fired in replay.
+    # The name for the cause of a replayed event, and the number of deadlines fired in replay.
+    label::String
     fired::Int64
 end
 
@@ -104,9 +105,10 @@ Select the replay backend for a static node, which is driven from recorded messa
 
 A replayed node initializes no `rcl` context and joins no DDS domain. Its time is the recorded time of the event it
 processes (see [`RCLC.now`](@ref)). Its timers fire at their deadlines in recorded time. Every `@publish` calls
-`published(name::Symbol, message, time::Int64)` with the name of the publisher, its message and the current time in
-nanoseconds. The message is valid only during the call, so copy what has to be kept. `nothing` discards published
-messages. A replayed node has no clients.
+`published(node, name::Symbol, message)` with the node, the name of the publisher and its message, which is valid only
+during the call, so copy what has to be kept. The time and the cause of the publication are `RCLC.now(node)` and
+[`RCLC.cause(node)`](@ref RCLC.cause). [`RCLC.BagOutput`](@ref) writes the published messages into a bag. `nothing`
+discards published messages. A replayed node has no clients.
 
 See also [`replay!`](@ref), [`RCLC.deliver!`](@ref).
 """
@@ -119,6 +121,9 @@ mutable struct ReplayClock
     now::Int64
     start::Int64
     started::Bool
+    # The cause of the current event, with an empty source for a message delivered without a cause.
+    source::String
+    source_id::Int64
 end
 
 # Each replayed node owns its clock, so one `Replay` can configure several nodes.
@@ -127,7 +132,7 @@ struct ReplayBackend{F}
     clock::ReplayClock
 end
 backend_state(::Live) = Live()
-backend_state(replay::Replay) = ReplayBackend(replay.published, ReplayClock(0, 0, false))
+backend_state(replay::Replay) = ReplayBackend(replay.published, ReplayClock(0, 0, false, "", 0))
 
 check_backend(::Live, _) = nothing
 check_backend(::ReplayBackend, entries::NamedTuple) =
@@ -176,7 +181,7 @@ function static_entity(::Val{:timer}, name::Symbol, ::Nothing, default::D, confi
     period isa Real && isfinite(period) && period > 0 || throw(ArgumentError("A timer period must be a finite positive number of seconds."))
     nanoseconds = round(UInt64, period * 1_000_000_000)
     nanoseconds > 0 || throw(ArgumentError("A timer period must be at least one nanosecond."))
-    return StaticTimer(name, nanoseconds, callback, args, C_NULL, nothing, false, Int64(0))
+    return StaticTimer(name, nanoseconds, callback, args, C_NULL, nothing, false, String(name), Int64(0))
 end
 
 function static_entity(::Val{:client}, name::Symbol, ::Type{Q}, ::Type{S}, default::D, configuration::NamedTuple) where {Q,S,D}
@@ -587,9 +592,13 @@ publish(node::StaticNode, ::Live, name::Val) = publish(entity(node, name)::Stati
 function publish(node::StaticNode, replay::ReplayBackend, ::Val{N}) where N
     entry = entity(node, Val(N))::StaticPublisher
     entry.message_initialized || throw_argument_error("This publisher is closed.")
-    isnothing(replay.published) || replay.published(N, entry.message, replay.clock.now)
+    observe(replay.published, node, entry, N)
     return nothing
 end
+
+# The publisher entry gives an observer the topic without a lookup at run time.
+observe(::Nothing, ::StaticNode, ::StaticPublisher, ::Symbol) = nothing
+observe(published::F, node::StaticNode, entry::StaticPublisher, name::Symbol) where F = (published(node, name, entry.message); nothing)
 
 function request(entry::StaticClient{Q}) where Q
     entry.initialized || throw_argument_error("This client is closed.")

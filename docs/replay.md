@@ -1,6 +1,6 @@
 # Replay — design
 
-**Status:** the replay backend is implemented and documented in the [README](../README.md#replay). `replay!` on top of ROSBags.jl is not implemented yet.
+**Status:** implemented and documented in the [README](../README.md#replay). This document keeps the reasons for the design.
 
 Replay drives a node of the [static interface](../README.md#static-interface) from recorded ROS 2 bags in the same process, without an `rcl` context, a DDS participant or a `ros2 bag play` subprocess. Reading the bags is the job of [ROSBags.jl](https://github.com/PatrickHaecker/ROSBags.jl), which RCLC.jl takes as a weak dependency.
 
@@ -39,8 +39,8 @@ Replay removes all three. ROSBags.jl merges the bags, a single loop delivers the
 
 ## Published messages
 
-- **Observation.** What a node publishes is handed to the function given to `Replay`, together with the publisher's name and the current time, instead of being sent over DDS. The function is part of the node's type, so the call dispatches statically. The message is the publisher's own `node.output`, which every publish sends by reference. The observer therefore receives it under the rule that holds for every subscription callback: the message is valid during the call, and an observer that keeps it copies it. `@publish node.output` therefore calls `publish(node, Val(:output))`, which reaches the node's backend.
-- **Output bags.** An observer provided by the extension writes the published messages into a derived bag through ROSBags.jl, serialized with `ROSMessages.serialize!`. The timestamp of a row is the time of the event whose callback published it. Its cause is the input bag file and row id, or the name of the timer and the number of its deadline. Such a bag replays as the input of a later stage, which then runs without the node that produced it.
+- **Observation.** What a node publishes is handed to the function given to `Replay`, as `published(node, name, message)`, instead of being sent over DDS. The function reads the time of the publication with `RCLC.now(node)` and its cause with `RCLC.cause(node)`. The function is part of the node's type, so the call dispatches statically. The message is the publisher's own `node.output`, which every publish sends by reference. The observer therefore receives it under the rule that holds for every subscription callback: the message is valid during the call, and an observer that keeps it copies it. `@publish node.output` therefore calls `publish(node, Val(:output))`, which reaches the node's backend.
+- **Output bags.** `RCLC.BagOutput(writer)`, whose writing method the extension defines, writes the published messages into a derived bag through ROSBags.jl, serialized with `ROSMessages.serialize!`. The timestamp of a row is the time of the event whose callback published it. Its cause is the input bag file and row id, or the name of the timer and the number of its deadline. Such a bag replays as the input of a later stage, which then runs without the node that produced it.
 
 ## Several recordings
 
@@ -48,21 +48,23 @@ Each call to `replay!` drives one node through one recording and runs single-thr
 
 ## Interface
 
-The backend is implemented as documented in the [README](../README.md#replay). The interface of `replay!` is a proposal, to be settled during its implementation.
+The interface is documented in the [README](../README.md#replay).
 
 ```julia
 using RCLC, ROSBags
 
-CounterNode("counter", Replay((name, message, time) -> record(name, message, time));
-        output = "/count",
-        input = @callback("/counter"(state)),
-        tick = @callback(period => on_tick!(state))) do node
+BagWriter("output") do writer
+    CounterNode("counter", Replay(RCLC.BagOutput(writer));
+            output = "/count",
+            input = @callback("/counter"(state)),
+            tick = @callback(period => on_tick!(state))) do node
 
-    replay!(node, Bag("recording/gnss"), Bag("recording/main"); offsets = (0, 250_000))
+        replay!(node, Bag("recording/gnss"), Bag("recording/main"); offsets = (0, 250_000))
+    end
 end
 ```
 
-`replay!` feeds the merged stream of ROSBags.jl to `RCLC.deliver!`, selecting the subscription by the index of the row's topic in `RCLC.subscription_topics(node)`. It ends with `RCLC.finish!`.
+`replay!` feeds the merged stream of ROSBags.jl to `RCLC.deliver!`, selecting the subscription by the index of the row's topic in `RCLC.subscription_topics(node)`. It ends with `RCLC.finish!`. Each topic goes to one subscription, so `replay!` rejects a node with two subscriptions of the same topic.
 
 ## Tests
 

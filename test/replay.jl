@@ -40,26 +40,30 @@ set(value) = message -> (message.data = UInt8(value); nothing)
 
 @testset "Replay order" begin
     log = Log()
-    published = Tuple{Symbol, UInt8, Int64}[]
-    observe(name, message, time) = (push!(published, (name, message.data, time)); nothing)
+    published = Tuple{Symbol, UInt8, Int64, Union{Nothing, Tuple{String, Int64}}}[]
+    observe(node, name, message) = (push!(published, (name, message.data, RCLC.now(node), RCLC.cause(node))); nothing)
     replay_node(log, Replay(observe)) do node
         @test node.ready
         @test RCLC.resources(node).native.support == C_NULL
         @test RCLC.subscription_topics(node) == ("/first", "/second")
         RCLC.deliver!(set(1), node, Val(:first), 1000)
+        @test isnothing(RCLC.cause(node))
         # The fast timer is due at 1010, after the message at 1010.
         RCLC.deliver!(set(2), node, Val(:second), 1010)
         # The gap until 1035 fires every deadline, slow before fast at 1020 by declaration.
         RCLC.deliver!(set(3), node, 1, 1035)
-        RCLC.deliver!(set(4), node, 2, 1040)
+        RCLC.deliver!(set(4), node, 2, 1040; cause = ("bag", Int64(9)))
+        @test RCLC.cause(node) == ("bag", 9)
         @test RCLC.now(node) == 1040
         RCLC.finish!(node)
         @test RCLC.now(node) == 1040
+        @test RCLC.cause(node) == ("fast", 4)
     end
     @test log == [(:first, 1000, 0x01), (:second, 1010, 0x02), (:fast, 1010, 0x02), (:slow, 1020, 0x02),
         (:fast, 1020, 0x02), (:fast, 1030, 0x02), (:first, 1035, 0x03), (:second, 1040, 0x04),
         (:slow, 1040, 0x04), (:fast, 1040, 0x04)]
-    @test published == [(:output, 0x03, 1010), (:output, 0x05, 1020), (:output, 0x06, 1030), (:output, 0x0a, 1040)]
+    @test published == [(:output, 0x03, 1010, ("fast", 1)), (:output, 0x05, 1020, ("fast", 2)),
+        (:output, 0x06, 1030, ("fast", 3)), (:output, 0x0a, 1040, ("fast", 4))]
 end
 
 @testset "Replay control" begin
