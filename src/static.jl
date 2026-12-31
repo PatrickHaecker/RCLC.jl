@@ -72,6 +72,9 @@ mutable struct StaticTimer{F,A}
     pointer::Cptr
     cfunction::Union{Nothing, Base.CFunction}
     initialized::Bool
+    # The name for the cause of a replayed event, and the number of deadlines fired in replay.
+    label::String
+    fired::Int64
 end
 
 mutable struct StaticClient{Q,S,F,A}
@@ -92,9 +95,53 @@ end
 
 const StaticCallbackEntity = Union{StaticSubscription, StaticTimer, StaticClient}
 
+# The backend of a node that runs on the ROS middleware.
+struct Live end
+
+"""
+    Replay(published = nothing)
+
+Select the replay backend for a static node, which is driven from recorded messages instead of the ROS middleware.
+
+A replayed node initializes no `rcl` context and joins no DDS domain. Its time is the recorded time of the event it
+processes (see [`RCLC.now`](@ref)). Its timers fire at their deadlines in recorded time. Every `@publish` calls
+`published(node, name::Symbol, message)` with the node, the name of the publisher and its message, which is valid only
+during the call, so copy what has to be kept. The time and the cause of the publication are `RCLC.now(node)` and
+[`RCLC.cause(node)`](@ref RCLC.cause). [`RCLC.BagOutput`](@ref) writes the published messages into a bag. `nothing`
+discards published messages. A replayed node has no clients.
+
+See also [`replay!`](@ref), [`RCLC.deliver!`](@ref).
+"""
+struct Replay{F}
+    published::F
+end
+Replay() = Replay(nothing)
+
+mutable struct ReplayClock
+    now::Int64
+    start::Int64
+    started::Bool
+    # The cause of the current event, with an empty source for a message delivered without a cause.
+    source::String
+    source_id::Int64
+end
+
+# Each replayed node owns its clock, so one `Replay` can configure several nodes.
+struct ReplayBackend{F}
+    published::F
+    clock::ReplayClock
+end
+backend_state(::Live) = Live()
+backend_state(replay::Replay) = ReplayBackend(replay.published, ReplayClock(0, 0, false, "", 0))
+
+check_backend(::Live, _) = nothing
+check_backend(::ReplayBackend, entries::NamedTuple) =
+    static_foreach(entry -> entry isa StaticClient && throw_argument_error("A replayed node cannot have clients."), values(entries))
+
 resources(node::StaticNode) = getfield(node, :resources)
 entities(node::StaticNode) = getfield(node, :entities)
 error_policy(node::StaticNode) = getfield(node, :error_policy)
+backend(node::StaticNode) = getfield(node, :backend)
 entity(node::StaticNode, ::Val{N}) where N = getfield(entities(node), N)
 
 function static_message(::Type{M}) where M
@@ -134,7 +181,7 @@ function static_entity(::Val{:timer}, name::Symbol, ::Nothing, default::D, confi
     period isa Real && isfinite(period) && period > 0 || throw(ArgumentError("A timer period must be a finite positive number of seconds."))
     nanoseconds = round(UInt64, period * 1_000_000_000)
     nanoseconds > 0 || throw(ArgumentError("A timer period must be at least one nanosecond."))
-    return StaticTimer(name, nanoseconds, callback, args, C_NULL, nothing, false)
+    return StaticTimer(name, nanoseconds, callback, args, C_NULL, nothing, false, String(name), Int64(0))
 end
 
 function static_entity(::Val{:client}, name::Symbol, ::Type{Q}, ::Type{S}, default::D, configuration::NamedTuple) where {Q,S,D}
@@ -230,6 +277,9 @@ end
     end
 
 Declare a fixed ROS node interface with a scoped do-block constructor.
+
+The constructor `Name(body, nodename[, backend]; entities...)` runs the node on the ROS middleware, or replays
+recorded messages into it with `backend = Replay(…)` (see [`Replay`](@ref)).
 """
 macro ROSNode(name::Symbol, body::Expr)
     declarations = node_declarations(__module__, body)
@@ -254,21 +304,24 @@ macro ROSNode(name::Symbol, body::Expr)
     end
     quote
         abstract type $name <: $StaticNode end
-        struct $implementation{E,P,G} <: $name
+        struct $implementation{E,P,G,B} <: $name
             entities::E
             resources::$StaticResources
             error_policy::P
+            backend::B
         end
         $(GlobalRef(RCLC, :gc_safe_spin))(::$implementation{E,P,G}) where {E,P,G} = G
-        function $name(body::B, nodename::AbstractString; namespace::AbstractString="", error_policy::Union{$ContinueOnError, $StopAndPropagate}=$ContinueOnError(), gc_safe::Bool=false, bindings...) where B
+        function $name(body::B, nodename::AbstractString, backend::Union{$Live, $Replay}=$Live(); namespace::AbstractString="", error_policy::Union{$ContinueOnError, $StopAndPropagate}=$ContinueOnError(), gc_safe::Bool=false, bindings...) where B
             configuration = (; bindings...)
             length(configuration) == $(length(names)) && all(name -> name in keys(configuration), $names) ||
                 throw(ArgumentError(Base.LazyString("Configure exactly these entities: ", $(join(string.(names), ", ")))))
             entries = NamedTuple{$names}(($(builds...),))
+            state = $(GlobalRef(RCLC, :backend_state))(backend)
+            $(GlobalRef(RCLC, :check_backend))(state, entries)
             node = if $(GlobalRef(RCLC, :check_gc_safe))(gc_safe)
-                $implementation{typeof(entries), typeof(error_policy), true}(entries, $StaticResources(name=String(nodename), namespace=String(namespace)), error_policy)
+                $implementation{typeof(entries), typeof(error_policy), true, typeof(state)}(entries, $StaticResources(name=String(nodename), namespace=String(namespace)), error_policy, state)
             else
-                $implementation{typeof(entries), typeof(error_policy), false}(entries, $StaticResources(name=String(nodename), namespace=String(namespace)), error_policy)
+                $implementation{typeof(entries), typeof(error_policy), false, typeof(state)}(entries, $StaticResources(name=String(nodename), namespace=String(namespace)), error_policy, state)
             end
             $static_foreach(entry -> $validate_callback(node, entry), values(entries))
             try
@@ -333,11 +386,24 @@ function copy_message_fields!(destination::M, source::M) where M
     return nothing
 end
 
-function initialize_entity!(node::StaticNode, entry::StaticPublisher{M}) where M
-    native = resources(node).native
+function initialize_message!(entry::StaticPublisher)
     init!(entry.owner)
     entry.message_initialized = true
     copy_message_fields!(entry.message, entry.owner)
+    return nothing
+end
+
+function initialize_message!(entry::StaticSubscription)
+    init!(entry.message)
+    entry.message_initialized = true
+    return nothing
+end
+
+initialize_message!(::StaticTimer) = nothing
+
+function initialize_entity!(node::StaticNode, entry::StaticPublisher{M}) where M
+    native = resources(node).native
+    initialize_message!(entry)
     entry.pointer = allocate(CBindings.rcl_get_zero_initialized_publisher())
     @ccall_rcl_ok :librclc.rclc_publisher_init_default(entry.pointer::Cptr, native.node::Cptr, typesupport(M)::Cptr, entry.topic::Cstring)::Cint
     entry.initialized = true
@@ -346,8 +412,7 @@ end
 
 function initialize_entity!(node::StaticNode, entry::StaticSubscription{M}) where M
     native = resources(node).native
-    init!(entry.message)
-    entry.message_initialized = true
+    initialize_message!(entry)
     entry.pointer = allocate(CBindings.rcl_get_zero_initialized_subscription())
     @ccall_rcl_ok :librclc.rclc_subscription_init_default(entry.pointer::Cptr, native.node::Cptr, typesupport(M)::Cptr, entry.topic::Cstring)::Cint
     entry.initialized = true
@@ -393,11 +458,18 @@ end
 
 callback_handle_count(::StaticPublisher) = 0
 callback_handle_count(::StaticCallbackEntity) = 1
-function prepare!(node::StaticNode)
-    state = resources(node)
-    native = state.native
+prepare!(node::StaticNode) = prepare!(node, backend(node))
+
+function check_unprepared(native::StaticNativeResources)
     native.closed && throw(ArgumentError("A closed static node cannot be prepared again."))
     native.ready && throw(ArgumentError("This static node is already prepared."))
+    return nothing
+end
+
+function prepare!(node::StaticNode, ::Live)
+    state = resources(node)
+    native = state.native
+    check_unprepared(native)
     native.allocator = allocate(CBindings.rcutils_get_default_allocator())
     native.support = allocate(CBindings.rclc_support_t)
     arguments = [PROGRAM_FILE; ARGS]
@@ -412,6 +484,15 @@ function prepare!(node::StaticNode)
     @ccall_rcl_ok :librclc.rclc_executor_init(native.executor::Cptr, context::Cptr, max(1, count)::Csize_t, native.allocator::Cptr)::Cint
     native.executor_initialized = true
     static_foreach(entry -> initialize_entity!(node, entry), values(entities(node)))
+    native.ready = true
+    return node
+end
+
+# A replayed node needs the C-initialized messages but no `rcl` handles, which `close` then has nothing to finalize.
+function prepare!(node::StaticNode, ::ReplayBackend)
+    native = resources(node).native
+    check_unprepared(native)
+    static_foreach(initialize_message!, values(entities(node)))
     native.ready = true
     return node
 end
@@ -500,12 +581,24 @@ function Base.close(node::StaticNode)
     return nothing
 end
 
-getpublisher(node::StaticNode, name::Symbol) = getproperty(entities(node), name)
 function publish(entry::StaticPublisher{M}) where M
     entry.initialized || throw_argument_error("This publisher is closed.")
     @ccall_rcl_ok :librcl.rcl_publish(entry.pointer::Cptr, entry.message::Ref{M}, C_NULL::Cptr)::Cint
     return nothing
 end
+
+publish(node::StaticNode, name::Val) = publish(node, backend(node), name)
+publish(node::StaticNode, ::Live, name::Val) = publish(entity(node, name)::StaticPublisher)
+function publish(node::StaticNode, replay::ReplayBackend, ::Val{N}) where N
+    entry = entity(node, Val(N))::StaticPublisher
+    entry.message_initialized || throw_argument_error("This publisher is closed.")
+    observe(replay.published, node, entry, N)
+    return nothing
+end
+
+# The publisher entry gives an observer the topic without a lookup at run time.
+observe(::Nothing, ::StaticNode, ::StaticPublisher, ::Symbol) = nothing
+observe(published::F, node::StaticNode, entry::StaticPublisher, name::Symbol) where F = (published(node, name, entry.message); nothing)
 
 function request(entry::StaticClient{Q}) where Q
     entry.initialized || throw_argument_error("This client is closed.")
@@ -527,6 +620,7 @@ function spin_ready!(node::StaticNode, iterations::Real=Inf64)
     state = resources(node)
     native, execution, failures = state.native, state.execution, state.failures
     native.ready && !native.closed || throw_argument_error("This static node is not ready.")
+    backend(node) isa Live || throw_argument_error("A replayed node is driven by replay! or RCLC.deliver!, not by spin!.")
     iterations >= 0 || throw_argument_error("The callback count must be nonnegative.")
     mapreduce(callback_handle_count, +, values(entities(node)); init=0) > 0 || throw_argument_error("This static node has no callbacks to spin.")
     propagate_failure(error_policy(node), failures)
@@ -545,5 +639,5 @@ function spin_ready!(node::StaticNode, iterations::Real=Inf64)
 end
 
 spin!(node::StaticNode, iterations::Real=Inf64) = spin_ready!(node, iterations)
-spin!(_::StaticNode, _::AbstractString) = throw(ArgumentError("Bag playback requires the dynamic node interface."))
-spin_ready!(_::StaticNode, _::AbstractString) = throw(ArgumentError("Bag playback requires the dynamic node interface."))
+spin!(_::StaticNode, _::AbstractString) = throw(ArgumentError("Replay a bag into a node constructed with Replay() with replay!, which `using ROSBags` defines."))
+spin_ready!(_::StaticNode, _::AbstractString) = throw(ArgumentError("Replay a bag into a node constructed with Replay() with replay!, which `using ROSBags` defines."))

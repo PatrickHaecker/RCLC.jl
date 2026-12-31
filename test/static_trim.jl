@@ -34,6 +34,23 @@ end
 end
 trim_stop!(_::TrimStopNode) = error("Expected stop policy error")
 
+function trim_replay(state::TrimState)
+    published = Ref(0)
+    observe(node, _, message) = (published[] += Int(message.data) + Int(RCLC.now(node)); nothing)
+    TrimNode("rclc_trim_replay", Replay(observe);
+        output = "/rclc_trim_output", input = @callback("/rclc_trim_input"(state)),
+        tick = @callback(1e-8 => trim_tick!(state))) do node
+
+        for (k, time) in enumerate(1000:4:1040)
+            RCLC.deliver!(message -> (message.data = k % UInt8; nothing), node, 1, time)
+        end
+        RCLC.finish!(node)
+        @assert RCLC.now(node) == 1040
+        @assert node.error_count == 1
+    end
+    return published[]
+end
+
 function (@main)(::Vector{String})::Cint
     first, second = TrimState(), TrimState()
     trim_node(first, "/rclc_trim_first") do a
@@ -63,7 +80,10 @@ function (@main)(::Vector{String})::Cint
         caught = true
     end
     @assert caught
-    @ccall puts("Static RCLC trim test passed: real publisher/subscription/timer callbacks, same-type instances, GC, continue/stop, and cleanup"::Cstring)::Cint
+    replayed = TrimState()
+    @assert trim_replay(replayed) == (1 + 1010) + (2 + 1020) + (3 + 1030) + (4 + 1040)
+    @assert replayed.received == 11 && replayed.sent == 4
+    @ccall puts("Static RCLC trim test passed: real publisher/subscription/timer callbacks, same-type instances, GC, continue/stop, replay, and cleanup"::Cstring)::Cint
     @ccall printf("Peak RSS bytes: %lu\n"::Cstring; Sys.maxrss()::Culong)::Cint
     return 0
 end

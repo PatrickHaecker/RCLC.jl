@@ -2,8 +2,12 @@
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 AsyncTestSets = "9f39c382-e7e8-4c55-9cb6-a4f4dd3dfea8"
 RCLC = "884ae1f1-0bdb-44ec-832e-04e010539992"
+ROSBags = "a5361e5a-615c-469c-b91c-64f255b69101"
+ROSMessages = "f312b3d1-7f76-41ec-9ce4-5a07ebda4be9"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 AsyncTestSets = {rev = "main", url = "https://github.com/PatrickHaecker/AsyncTestSets.jl"}
+ROSBags = {rev = "implementation", url = "https://github.com/PatrickHaecker/ROSBags.jl"}
+ROSMessages = {rev = "serialize", url = "https://github.com/PatrickHaecker/ROSMessages.jl"}
