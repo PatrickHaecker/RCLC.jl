@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# `actions: write` lets julia-actions/cache delete its old caches.
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  test:
+    name: ROS ${{ matrix.ros }}, Julia ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    container: ros:${{ matrix.ros }}-ros-base
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1']
+        ros: [jazzy]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install rclc
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential curl ca-certificates \
+            ros-${{ matrix.ros }}-rclc ros-${{ matrix.ros }}-example-interfaces ros-${{ matrix.ros }}-std-srvs
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - name: Generate the native bindings
+        run: |
+          source /opt/ros/${{ matrix.ros }}/setup.bash
+          julia --startup-file=no --project=gen -e 'using Pkg; Pkg.instantiate(); include(joinpath(dirname(Base.active_project()), "generate.jl"))'
+      - name: Test
+        run: |
+          source /opt/ros/${{ matrix.ros }}/setup.bash
+          julia --startup-file=no --project -e 'using Pkg; Pkg.test()'
+      - name: Test trimming
+        run: |
+          source /opt/ros/${{ matrix.ros }}/setup.bash
+          julia --startup-file=no --project=test/trim -e 'using Pkg; Pkg.instantiate()'
+          julia --startup-file=no --project=test/trim test/run_static_trim.jl
